@@ -109,13 +109,20 @@ _HNSW_MAX_SCAN_TUPLES = 2147483647
 # It also ends the scan when its memory passes work_mem * hnsw.scan_mem_multiplier (1 by
 # default). The memory grows with the rows returned, about 1 KB per row in the
 # measurement below, so the multiplier follows the limit: one work_mem per 1,000 rows,
-# the most one pass returns. pgvector caps the multiplier at 1,000.
+# the most one pass returns.
 # Measured locally on 200,000 stored embeddings of 1,024 dimensions (m = 8, work_mem
-# 4MB, 10 queries, against an exact scan): a limit of 50,000 returned 21,534 to 27,531
-# rows with the multiplier at 1 and all 50,000 from 5 up; a limit of 20,000 found 0.632
-# of the exact result at 1 and 0.966 from 5 up.
+# 4MB, 10 queries, against an exact scan): a limit of 20,000 found 0.632 of the exact
+# result with the multiplier at 1 and 0.966 from 5 up, and a limit of 50,000 returned
+# 21,534 to 27,531 rows at 1.
 _HNSW_ROWS_PER_WORK_MEM = 1000
-_HNSW_MAX_SCAN_MEM_MULTIPLIER = 1000
+# An indexed search takes time in proportion to its limit and the exact scan in
+# proportion to the collection, so a search for more than 20,000 rows keeps the exact
+# scan. The cutoff bounds what an indexed search costs; it does not make it the faster
+# one on every collection. Measured through ``search`` on the embeddings above: with
+# 200,000 rows the indexed search was faster up to a limit of 12,000 and slower from
+# 14,000 (442 ms against 329 ms at 20,000); with 50,000 rows it was faster up to 5,000
+# and slower at 8,000.
+_HNSW_MAX_INDEXED_LIMIT = 20000
 # Postgres truncates identifiers to NAMEDATALEN - 1 bytes, with only a NOTICE.
 _PG_MAX_IDENTIFIER_BYTES = 63
 # Vectors reach Postgres in binary through an asyncpg pool of the adapter's own
@@ -328,9 +335,7 @@ def hnsw_scan_settings(limit: int) -> dict[str, str]:
         "hnsw.ef_search": str(min(max(limit, _HNSW_DEFAULT_EF_SEARCH), _HNSW_MAX_EF_SEARCH)),
         "hnsw.iterative_scan": _HNSW_ITERATIVE_SCAN,
         "hnsw.max_scan_tuples": str(_HNSW_MAX_SCAN_TUPLES),
-        "hnsw.scan_mem_multiplier": str(
-            min(math.ceil(limit / _HNSW_ROWS_PER_WORK_MEM), _HNSW_MAX_SCAN_MEM_MULTIPLIER)
-        ),
+        "hnsw.scan_mem_multiplier": str(math.ceil(limit / _HNSW_ROWS_PER_WORK_MEM)),
     }
 
 
@@ -1554,7 +1559,12 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             # The collection's own column type: one created as ``vector`` keeps it.
             column_type = _stored_type(PGVectorDataPoint.c.vector)
             indexed_type = _indexed_type(dimensions, column_type)
-            use_index = indexed_type is not None and not node_name and not exact_scan_required
+            use_index = (
+                indexed_type is not None
+                and not node_name
+                and not exact_scan_required
+                and limit <= _HNSW_MAX_INDEXED_LIMIT
+            )
             if use_index:
                 # The settings of the indexed scan, in one statement (one round trip).
                 await session.execute(

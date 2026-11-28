@@ -3,8 +3,8 @@
 The unit tests pin the generated SQL; these run it. They check that ``create_collection``
 builds the index, that the planner uses it for the adapter's own search query, that a
 search returns ``limit`` rows sorted by score (also above the 1,000 rows one pass over
-the index returns, and while deleted rows are still in it) and a ``limit=None`` search
-every row, and
+the index returns, and while deleted rows are still in it), that a search for more than
+20,000 rows stays exact, that a ``limit=None`` search returns every row, and
 that the migration indexes a collection created before indexes existed, in both the
 dedicated-database and the shared-database (per-dataset schema) layout.
 
@@ -524,20 +524,31 @@ async def test_new_indexes_are_built_with_eight_links_per_node(cleanup):
 
 @pytest.mark.parametrize(
     ("limit", "ef_search"),
-    [(10, 100), (100, 100), (300, 300), (1000, 1000), (1001, 1000)],
+    [
+        (10, 100),
+        (100, 100),
+        (300, 300),
+        (1000, 1000),
+        (1001, 1000),
+        (20000, 1000),
+        (20001, None),
+    ],
 )
 async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_search, cleanup):
     """``hnsw.ef_search`` is 100, or the limit when it is larger, up to pgvector's cap of
-    1,000. The search runs with the settings of ``hnsw_scan_settings``, and a limit above
-    the row count returns every row."""
+    1,000, and the search runs with the settings of ``hnsw_scan_settings``. A limit above
+    the row count returns every row. Above 20,000 rows the search keeps the exact scan
+    and sets none of them."""
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
     await _fill(adapter, collection, 30)
 
     settings = []
+    statements = []
 
     def _capture(_conn, _cursor, statement, parameters, _context, _many):
+        statements.append(statement)
         if "set_config" in statement:
             values = [value for value in parameters if isinstance(value, str)]
             settings.append(dict(zip(values[0::2], values[1::2])))
@@ -551,8 +562,12 @@ async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_sear
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", _capture)
 
     assert len(results) == min(limit, 30)
-    assert settings == [hnsw_scan_settings(limit)]
-    assert settings[0]["hnsw.ef_search"] == str(ef_search)
+    if ef_search is None:
+        assert settings == []
+        assert "SET LOCAL enable_indexscan = off" in statements
+    else:
+        assert settings == [hnsw_scan_settings(limit)]
+        assert settings[0]["hnsw.ef_search"] == str(ef_search)
 
 
 async def test_a_search_for_more_rows_than_one_pass_returns_uses_the_index(cleanup):

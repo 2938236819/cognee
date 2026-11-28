@@ -143,13 +143,13 @@ def test_search_orders_by_the_indexed_expression():
         (1000, "1000", "1"),
         (1001, "1000", "2"),
         (5000, "1000", "5"),
-        (2_000_000, "1000", "1000"),
+        (20000, "1000", "20"),
     ],
 )
 def test_an_indexed_search_is_an_iterative_scan_sized_to_the_limit(limit, ef_search, memory):
     """One pass examines 100 candidates, or the limit up to pgvector's cap of 1,000; the
     scan then continues until the limit is met, with no stop on tuples scanned and one
-    ``work_mem`` per 1,000 rows asked for (pgvector caps that at 1,000)."""
+    ``work_mem`` per 1,000 rows asked for."""
     assert hnsw_scan_settings(limit) == {
         "enable_seqscan": "off",
         "hnsw.ef_search": ef_search,

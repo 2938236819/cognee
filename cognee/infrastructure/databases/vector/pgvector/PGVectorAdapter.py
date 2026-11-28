@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import re
 import threading
 from typing import Any
@@ -71,9 +72,10 @@ _ACCESS_CONTROL_DEFAULT_POOL_ARGS = {"pool_size": 2, "max_overflow": 10}
 # 4,000; a larger embedding stays unindexed and is searched by a full scan.
 _HNSW_VECTOR_MAX_DIMENSIONS = 2000
 _HNSW_HALFVEC_MAX_DIMENSIONS = 4000
-# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0): new collections store
-# halfvec, so the adapter requires it (see ``_pgvector_version``).
-_MIN_PGVECTOR = (0, 7, 0)
+# The halfvec type arrived in pgvector 0.7.0 (HNSW in 0.5.0) and iterative index scans
+# in 0.8.0: new collections store halfvec and every indexed search is an iterative scan,
+# so the adapter requires 0.8.0 (see ``_pgvector_version``).
+_MIN_PGVECTOR = (0, 8, 0)
 # Links per node (m) and build-time candidate list (ef_construction) of new HNSW
 # indexes. pgvector's defaults are m = 16 and ef_construction = 64; only m is changed.
 # With many concurrent writers the index insert dominates a write, and its cost grows
@@ -90,10 +92,30 @@ _HNSW_EF_CONSTRUCTION = 64
 # Searches use at least 100 (pgvector's own default is 40). In the measurement above that
 # gives an index with m = 8 a recall@10 of 0.971, where m = 16 had 0.974 at 40, for a
 # median query of 4.8 ms against 2.9 ms; an index built with m = 16 reaches 0.989 at 100.
-# A larger limit raises the setting. pgvector caps it at 1,000, so a limit above that
-# keeps the exact full scan.
+# A larger limit raises the setting, up to pgvector's cap of 1,000.
 _HNSW_DEFAULT_EF_SEARCH = 100
 _HNSW_MAX_EF_SEARCH = 1000
+# One pass over the index returns fewer rows than the limit when the limit is above
+# hnsw.ef_search, and when some of its candidates are rows deleted since the last vacuum
+# (measured: 22 rows for a limit of 100 after 80% of a collection was deleted). An
+# iterative scan (pgvector 0.8.0) keeps scanning until the limit is met. relaxed_order
+# finds more of the nearest rows than strict_order, and the results are sorted by their
+# exact distance afterwards either way.
+_HNSW_ITERATIVE_SCAN = "relaxed_order"
+# pgvector ends an iterative scan after hnsw.max_scan_tuples tuples (20,000 by default)
+# and returns what it has, which is fewer rows than a larger limit asks for. The stop is
+# lifted: this is the setting's maximum.
+_HNSW_MAX_SCAN_TUPLES = 2147483647
+# It also ends the scan when its memory passes work_mem * hnsw.scan_mem_multiplier (1 by
+# default). The memory grows with the rows returned, about 1 KB per row in the
+# measurement below, so the multiplier follows the limit: one work_mem per 1,000 rows,
+# the most one pass returns. pgvector caps the multiplier at 1,000.
+# Measured locally on 200,000 stored embeddings of 1,024 dimensions (m = 8, work_mem
+# 4MB, 10 queries, against an exact scan): a limit of 50,000 returned 21,534 to 27,531
+# rows with the multiplier at 1 and all 50,000 from 5 up; a limit of 20,000 found 0.632
+# of the exact result at 1 and 0.966 from 5 up.
+_HNSW_ROWS_PER_WORK_MEM = 1000
+_HNSW_MAX_SCAN_MEM_MULTIPLIER = 1000
 # Postgres truncates identifiers to NAMEDATALEN - 1 bytes, with only a NOTICE.
 _PG_MAX_IDENTIFIER_BYTES = 63
 # Vectors reach Postgres in binary through an asyncpg pool of the adapter's own
@@ -290,6 +312,26 @@ def hnsw_index_statement(
         f"ON {table} USING hnsw ({indexed} {indexed_type}_cosine_ops) "
         f"WITH (m = {_HNSW_M}, ef_construction = {_HNSW_EF_CONSTRUCTION})"
     )
+
+
+def hnsw_scan_settings(limit: int) -> dict[str, str]:
+    """The transaction-local settings an indexed search for ``limit`` rows runs with.
+
+    The scan is iterative: past its first ``hnsw.ef_search`` candidates it keeps scanning
+    the index until ``limit`` rows are returned. pgvector's own stops are lifted (tuples
+    scanned) or sized to the limit (memory), see the constants above.
+    """
+    return {
+        # The planner underestimates a full scan of TOASTed vectors and picks it even
+        # when the index exists, so it is steered off it.
+        "enable_seqscan": "off",
+        "hnsw.ef_search": str(min(max(limit, _HNSW_DEFAULT_EF_SEARCH), _HNSW_MAX_EF_SEARCH)),
+        "hnsw.iterative_scan": _HNSW_ITERATIVE_SCAN,
+        "hnsw.max_scan_tuples": str(_HNSW_MAX_SCAN_TUPLES),
+        "hnsw.scan_mem_multiplier": str(
+            min(math.ceil(limit / _HNSW_ROWS_PER_WORK_MEM), _HNSW_MAX_SCAN_MEM_MULTIPLIER)
+        ),
+    }
 
 
 def _indexed_distance(vector_column, query_vector: list[float], indexed_type: str, dimensions: int):
@@ -732,7 +774,7 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         return choose_stored_vector_size(widths, self.name)
 
     async def _pgvector_version(self, executor=None) -> PgvectorVersion | None:
-        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.7.0.
+        """The installed pgvector version; raises ``PgvectorVersionError`` below 0.8.0.
 
         Cached once known and supported. None (the extension is not installed yet) is not
         cached, so the first collection created after ``CREATE EXTENSION`` still checks
@@ -1512,13 +1554,18 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             # The collection's own column type: one created as ``vector`` keeps it.
             column_type = _stored_type(PGVectorDataPoint.c.vector)
             indexed_type = _indexed_type(dimensions, column_type)
-            use_index = (
-                indexed_type is not None
-                and not node_name
-                and not exact_scan_required
-                and limit <= _HNSW_MAX_EF_SEARCH
-            )
-            if indexed_type == column_type and not use_index:
+            use_index = indexed_type is not None and not node_name and not exact_scan_required
+            if use_index:
+                # The settings of the indexed scan, in one statement (one round trip).
+                await session.execute(
+                    select(
+                        *[
+                            func.set_config(name, value, True)
+                            for name, value in hnsw_scan_settings(limit).items()
+                        ]
+                    )
+                )
+            elif indexed_type == column_type:
                 # When the index is on the column itself (every indexed halfvec column, a
                 # vector column up to 2,000 dimensions), Postgres would also pick it for
                 # an exact ORDER BY and return at most hnsw.ef_search rows, before any
@@ -1556,18 +1603,12 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
                 )
                 if use_index:
                     # Order by the indexed expression so the HNSW index serves the scan.
-                    # The planner underestimates a full scan of TOASTed vectors and picks
-                    # it even when the index exists, so it is steered off it here; the
-                    # returned similarity stays the exact cosine distance, and the rows are
-                    # re-sorted by it below.
+                    # The returned similarity stays the exact cosine distance, and the rows
+                    # are re-sorted by it below.
                     query = query.order_by(
                         _indexed_distance(
                             PGVectorDataPoint.c.vector, query_vector, indexed_type, dimensions
                         )
-                    )
-                    await session.execute(text("SET LOCAL enable_seqscan = off"))
-                    await session.execute(
-                        text(f"SET LOCAL hnsw.ef_search = {max(limit, _HNSW_DEFAULT_EF_SEARCH)}")
                     )
                 else:
                     query = query.order_by("similarity")

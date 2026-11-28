@@ -2,7 +2,9 @@
 
 The unit tests pin the generated SQL; these run it. They check that ``create_collection``
 builds the index, that the planner uses it for the adapter's own search query, that a
-search returns ``limit`` rows sorted by score and a ``limit=None`` search every row, and
+search returns ``limit`` rows sorted by score (also above the 1,000 rows one pass over
+the index returns, and while deleted rows are still in it) and a ``limit=None`` search
+every row, and
 that the migration indexes a collection created before indexes existed, in both the
 dedicated-database and the shared-database (per-dataset schema) layout.
 
@@ -41,6 +43,7 @@ try:
         PGVectorAdapter,
         hnsw_index_name,
         hnsw_index_statement,
+        hnsw_scan_settings,
     )
     from cognee.modules.migrations.versions import pgvector_hnsw_indexes
 except ModuleNotFoundError:  # postgres extra not installed
@@ -147,7 +150,9 @@ async def _create_vector_collection(
             await conn.execute(text(statement))
 
 
-async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, query_vector):
+async def _assert_search_uses_index(
+    adapter: PGVectorAdapter, collection: str, query_vector, limit: int = 100
+):
     """Run the adapter's own search, EXPLAIN its statement with its settings, and return
     the results."""
     captured = []
@@ -158,14 +163,16 @@ async def _assert_search_uses_index(adapter: PGVectorAdapter, collection: str, q
 
     event.listen(adapter.engine.sync_engine, "before_cursor_execute", _capture)
     try:
-        results = await adapter.search(collection, query_vector=query_vector, limit=100)
+        results = await adapter.search(collection, query_vector=query_vector, limit=limit)
     finally:
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", _capture)
 
     statement, parameters = captured[-1]
     async with adapter.engine.begin() as conn:
-        await conn.execute(text("SET LOCAL enable_seqscan = off"))
-        await conn.execute(text("SET LOCAL hnsw.ef_search = 100"))
+        for name, value in hnsw_scan_settings(limit).items():
+            await conn.execute(
+                text("SELECT set_config(:name, :value, true)"), {"name": name, "value": value}
+            )
         plan = await conn.exec_driver_sql("EXPLAIN " + statement, parameters)
         plan_text = "\n".join(row[0] for row in plan)
     assert f'Index Scan using "{hnsw_index_name(collection)}"' in plan_text, plan_text
@@ -517,11 +524,12 @@ async def test_new_indexes_are_built_with_eight_links_per_node(cleanup):
 
 @pytest.mark.parametrize(
     ("limit", "ef_search"),
-    [(10, 100), (100, 100), (300, 300), (1000, 1000), (1001, None)],
+    [(10, 100), (100, 100), (300, 300), (1000, 1000), (1001, 1000)],
 )
 async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_search, cleanup):
-    """``hnsw.ef_search`` is 100, or the limit when it is larger; above pgvector's cap of
-    1,000 the search keeps the exact scan and sets nothing."""
+    """``hnsw.ef_search`` is 100, or the limit when it is larger, up to pgvector's cap of
+    1,000. The search runs with the settings of ``hnsw_scan_settings``, and a limit above
+    the row count returns every row."""
     adapter = _adapter(8)
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
@@ -529,9 +537,10 @@ async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_sear
 
     settings = []
 
-    def _capture(_conn, _cursor, statement, _parameters, _context, _many):
-        if "hnsw.ef_search" in statement:
-            settings.append(statement)
+    def _capture(_conn, _cursor, statement, parameters, _context, _many):
+        if "set_config" in statement:
+            values = [value for value in parameters if isinstance(value, str)]
+            settings.append(dict(zip(values[0::2], values[1::2])))
 
     event.listen(adapter.engine.sync_engine, "before_cursor_execute", _capture)
     try:
@@ -542,5 +551,46 @@ async def test_an_indexed_search_examines_at_least_100_candidates(limit, ef_sear
         event.remove(adapter.engine.sync_engine, "before_cursor_execute", _capture)
 
     assert len(results) == min(limit, 30)
-    expected = [] if ef_search is None else [f"SET LOCAL hnsw.ef_search = {ef_search}"]
-    assert settings == expected
+    assert settings == [hnsw_scan_settings(limit)]
+    assert settings[0]["hnsw.ef_search"] == str(ef_search)
+
+
+async def test_a_search_for_more_rows_than_one_pass_returns_uses_the_index(cleanup):
+    """One pass over the index returns at most ``hnsw.ef_search`` rows, 1,000 at most.
+    The iterative scan continues until the limit is met."""
+    adapter = _adapter(8)
+    collection = f"HnswLive_{uuid4().hex[:8]}_text"
+    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
+    points = await _fill(adapter, collection, 1500)
+
+    query_vector = adapter.embedding_engine.vector("point 7")
+    results = await _assert_search_uses_index(adapter, collection, query_vector, limit=1200)
+
+    assert len(results) == 1200
+    assert len({result.id for result in results}) == 1200
+    scores = [result.score for result in results]
+    assert scores == sorted(scores)
+    assert results[0].id == points[7].id
+
+
+async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(cleanup):
+    """A deleted row stays in the index until the table is vacuumed, and one pass counts
+    it among its candidates: with 400 of 500 rows deleted, a pass of 100 candidates
+    reaches about 20 live rows. The iterative scan continues until the limit is met."""
+    adapter = _adapter(8)
+    collection = f"HnswLive_{uuid4().hex[:8]}_text"
+    cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
+    points = await _fill(adapter, collection, 500)
+    async with adapter.engine.begin() as conn:
+        await conn.execute(text(f'ALTER TABLE "{collection}" SET (autovacuum_enabled = off)'))
+    kept = {point.id for index, point in enumerate(points) if index % 5 == 0}
+    await adapter.delete_data_points(
+        collection, [point.id for point in points if point.id not in kept]
+    )
+
+    results = await adapter.search(
+        collection, query_vector=adapter.embedding_engine.vector("x"), limit=50
+    )
+
+    assert len(results) == 50
+    assert {result.id for result in results} <= kept

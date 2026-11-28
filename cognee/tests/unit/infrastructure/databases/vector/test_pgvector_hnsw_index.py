@@ -5,8 +5,9 @@ stores ``halfvec``, indexed on the column up to 4,000 dimensions (pgvector's HNS
 halfvec). A collection created by an earlier release with a ``vector`` column keeps it:
 pgvector indexes ``vector`` up to 2,000 dimensions, so a wider one is indexed through a
 halfvec cast, and the search must order by that same expression for the planner to use the
-index. The adapter requires pgvector 0.7.0, the first release with halfvec. New indexes are
-built with 8 links per node (``m``) instead of pgvector's 16, see ``_HNSW_M``.
+index. The adapter requires pgvector 0.8.0: halfvec arrived in 0.7.0, and the iterative
+index scans every indexed search uses in 0.8.0. New indexes are built with 8 links per
+node (``m``) instead of pgvector's 16, see ``_HNSW_M``.
 """
 
 import pytest
@@ -27,6 +28,7 @@ from cognee.infrastructure.databases.vector.pgvector.PGVectorAdapter import (
     _indexed_type,
     hnsw_index_name,
     hnsw_index_statement,
+    hnsw_scan_settings,
     parse_pgvector_version,
 )
 from cognee.modules.migrations.versions import pgvector_hnsw_indexes
@@ -132,9 +134,34 @@ def test_search_orders_by_the_indexed_expression():
     assert _compiled(3072, HALFVEC) == '"Entity_name".vector <=> %(vector_1)s'
 
 
-# The adapter runs on pgvector 0.7.0 or newer only (older raises PgvectorVersionError),
+@pytest.mark.parametrize(
+    ("limit", "ef_search", "memory"),
+    [
+        (1, "100", "1"),
+        (100, "100", "1"),
+        (300, "300", "1"),
+        (1000, "1000", "1"),
+        (1001, "1000", "2"),
+        (5000, "1000", "5"),
+        (2_000_000, "1000", "1000"),
+    ],
+)
+def test_an_indexed_search_is_an_iterative_scan_sized_to_the_limit(limit, ef_search, memory):
+    """One pass examines 100 candidates, or the limit up to pgvector's cap of 1,000; the
+    scan then continues until the limit is met, with no stop on tuples scanned and one
+    ``work_mem`` per 1,000 rows asked for (pgvector caps that at 1,000)."""
+    assert hnsw_scan_settings(limit) == {
+        "enable_seqscan": "off",
+        "hnsw.ef_search": ef_search,
+        "hnsw.iterative_scan": "relaxed_order",
+        "hnsw.max_scan_tuples": "2147483647",
+        "hnsw.scan_mem_multiplier": memory,
+    }
+
+
+# The adapter runs on pgvector 0.8.0 or newer only (older raises PgvectorVersionError),
 # so the frozen statement is compared where both run.
-@pytest.mark.parametrize("version", [(0, 7, 0), CURRENT])
+@pytest.mark.parametrize("version", [CURRENT])
 @pytest.mark.parametrize("dimensions", [1536, 3072, 4097])
 @pytest.mark.parametrize("table_name", ["Entity_name", "B" * 70])
 def test_migration_statements_match_the_adapter(version, dimensions, table_name):
@@ -276,7 +303,7 @@ class _VersionConnection:
         return _Result()
 
 
-@pytest.mark.parametrize("version", ["0.6.2", "0.5.1", "0.4.4"])
+@pytest.mark.parametrize("version", ["0.7.4", "0.6.2", "0.5.1", "0.4.4"])
 @pytest.mark.asyncio
 async def test_an_outdated_pgvector_raises_a_clear_error(version):
     from cognee.infrastructure.databases.vector.exceptions import PgvectorVersionError
@@ -286,11 +313,11 @@ async def test_an_outdated_pgvector_raises_a_clear_error(version):
         await adapter._pgvector_version(_VersionConnection(version))
     message = str(raised.value)
     assert f"version {version}" in message
-    assert "0.7.0 or newer" in message
+    assert "0.8.0 or newer" in message
     assert "ALTER EXTENSION vector UPDATE" in message
     # Not cached: an upgraded extension is seen without a restart.
     assert adapter._pgvector_version_cache is None
-    assert await adapter._pgvector_version(_VersionConnection("0.7.0")) == (0, 7, 0)
+    assert await adapter._pgvector_version(_VersionConnection("0.8.0")) == (0, 8, 0)
 
 
 @pytest.mark.asyncio
@@ -330,7 +357,7 @@ class _OutdatedEngine(_Engine):
 
 def _assert_outdated(raised):
     assert "version 0.6.2" in str(raised.value)
-    assert "0.7.0 or newer" in str(raised.value)
+    assert "0.8.0 or newer" in str(raised.value)
 
 
 @pytest.mark.asyncio

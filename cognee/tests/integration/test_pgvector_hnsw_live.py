@@ -593,6 +593,10 @@ async def test_a_search_returns_limit_rows_while_deleted_rows_are_in_the_index(c
     it among its candidates: with 400 of 500 rows deleted, a pass of 100 candidates
     reaches about 20 live rows. The iterative scan continues until the limit is met."""
     adapter = _adapter(8)
+    # One table, whatever the default layout is: autovacuum is switched off per table,
+    # which the parent of a partitioned collection does not take, and with partitions
+    # every partition's pass brings its own candidates.
+    adapter.collection_partitions = 1
     collection = f"HnswLive_{uuid4().hex[:8]}_text"
     cleanup.append((adapter, f'DROP TABLE IF EXISTS "{collection}"'))
     points = await _fill(adapter, collection, 500)

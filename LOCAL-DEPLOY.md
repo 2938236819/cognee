@@ -84,7 +84,12 @@ docker compose -f docker-compose.local.yml ps / logs -f cognee / up -d --build /
 
 # tdai（stop-all.sh 不带 --purge 不删数据卷；千万别加 --purge）
 cd /Volumes/PSSD/docker/TencentDB-Agent-Memory/deploy/global-images
-./stop-all.sh && ./start-memory-core.sh && ./start-memory-hub.sh && ./start-proxy.sh
+./stop-all.sh && ./start-memory-core.sh && ./start-memory-hub.sh && PROXY_FULL_STACK=1 ./start-proxy.sh
+
+# ⚠️ start-proxy.sh 必须带 PROXY_FULL_STACK=1！
+#   裸跑会按"最小可用"重新生成配置，把 auth/sessionInit/tdai 三大开关全关，
+#   症状：新会话不弹团队/Agent 选择弹窗、记忆不再注入。
+#   （start-all.sh 内部自带这个变量；单独重启 proxy 时必须手动加。）
 
 # Ollama
 ollama list / ollama ps / ollama pull <model>

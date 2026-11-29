@@ -6,15 +6,15 @@
 
 ## 当前模型架构（2026-11-29 最终版：云端 LLM + 本地向量）
 
-| 用途 | 模型 | 跑在哪 | 上下文 |
+| 用途 | 模型 | 跑在哪 | 额度 |
 |---|---|---|---|
-| tdai proxy 对话转发（DSH 主对话） | `glm-5.3-flash`（公司 key） | 智谱云 | 128K+ |
-| tdai 记忆注入的 LLM | `glm-5.3-flash` | 智谱云 | 128K+ |
-| Cognee 记忆抽取（cognify 的 LLM） | `glm-5.3-flash` | 智谱云 | 128K+ |
-| Cognee 向量化 | `bge-m3`（1024 维） | 宿主 Ollama | — |
+| **真实干活**（DSH 对话转发） | `glm-5.3-flash` | 智谱云 | **公司 key**（质量优先） |
+| tdai 记忆注入/摘要 | `MiniMax-M3.1-Flash` | MiniMax 云 | 个人额度（后台小任务） |
+| Cognee 记忆抽取（cognify） | `MiniMax-M3.1-Flash` | MiniMax 云 | 个人额度（实测 85 节点/183 边，16.5 秒） |
+| Cognee 向量化 + tdai 检索向量 | `bge-m3`（1024 维） | 宿主 Ollama | 免费 |
 
-原因：本地 7B 上下文 32K 封顶（64K 时 swap 抖动不可用）、抽取质量差（2 节点 vs GLM 的 54 节点）。
-混合方案：LLM 吃云端的上下文和质量，高频低价的 embedding 留本地。实测建图 54 节点/108 边，cognify 23 秒。
+分层原则：**公司额度只花在真实干活上**；记忆抽取是后台高频结构化小任务，flash 级模型够用；
+embedding 最高频且免费，留在本地。
 
 演进史：opencode.ai（余额耗尽 402）→ 本地 Ollama 7B（上下文/质量受限）→ GLM+本地混合（当前）。
 

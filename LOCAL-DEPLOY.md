@@ -1,7 +1,16 @@
 # Cognee 本地部署说明
 
 部署位置：`/Volumes/PSSD/docker/cognee`
+自有 fork：[2938236819/cognee](https://github.com/2938236819/cognee)，本地改动在 **`local/dsh`** 分支
 上游仓库：[topoteretes/cognee](https://github.com/topoteretes/cognee)（Apache-2.0，v1.6.11）
+
+```bash
+git remote -v          # origin = 自己的 fork，upstream = 上游
+git log --oneline -2   # local/dsh 分支上是本地适配 commit
+```
+
+升级流程：GitHub 上对 fork 的 `main` 点 **Sync fork** → 本地 `git fetch origin && git rebase origin/main`
+→ 冲突处按本节「本地适配」重放 → `docker compose -f docker-compose.local.yml up -d --build`。
 
 ## 访问
 
@@ -120,3 +129,51 @@ git status          # 若已 init 仓库
 # 拉新版本（tar 包方式下载，见部署记录）
 docker compose -f docker-compose.local.yml up -d --build
 ```
+
+
+## 接入 DSH（自动召回 / 自动捕获）
+
+插件：`@wfm-cn/dsh-cognee-memory`
+仓库：https://github.com/2938236819/dsh-plugins/tree/main/packages/cognee-memory
+
+它是 **DSH 宿主插件**，不是 MCP——MCP 只能让模型主动调工具，做不到每轮自动注入。
+
+| 能力 | 钩子 | 默认 |
+| - | - | - |
+| 自动召回（检索后注入上下文） | `system-prompt/assemble` | 开 |
+| 自动捕获（对话写回数据集） | `session/event` | 开 |
+| `cognee_search` / `cognee_remember` / `cognee_cognify` | — | 始终可用 |
+
+### API Key
+
+```bash
+printf '%s' '<cognee api key>' > ~/.dsh/cognee-api-key && chmod 600 ~/.dsh/cognee-api-key
+```
+
+Cognee 的鉴权头是 **`X-Api-Key`**（`Authorization: Bearer <key>` 会 401，只有 JWT 走 Bearer）。
+
+### 配置
+
+`~/.dsh/profiles/desktop/package.json` 的 `dsh.profile.bundles` 里已加入
+`@wfm-cn/dsh-cognee-memory`；参数在插件自带的 `cordis.patch.yml`：
+
+```yaml
+autoRecall: true     # 关掉就只留工具
+autoCapture: true    # 关掉就不写回
+topK: 3
+maxChars: 400
+timeoutMs: 3000
+searchType: CHUNKS   # GRAPH_COMPLETION 会再走一次 LLM
+```
+
+改完重启 DSH 生效。
+
+### 与 tdai 的关系
+
+两者并存，注入位置不同：tdai 走 model provider 注入对话记忆，本插件走
+`system-prompt/assemble` 注入知识片段。若发现上下文重复，把 `autoRecall` 关掉即可。
+
+### 不自动建图的原因
+
+自动捕获只做 `add`（切片 + 向量化，秒级），不跑 `cognify`（要 LLM 建图，几秒到几分钟）。
+需要让新写入的内容进入知识图谱时，显式调 `cognee_cognify`，或以后加定时任务。

@@ -107,3 +107,20 @@ cd /Volumes/PSSD/docker/cognee
 `@wfm-cn/dsh-cognee-memory` v0.2.2（https://github.com/2938236819/dsh-plugins）：
 自动召回 + 自动捕获 + 设置页（DSH 设置 → Cognee 记忆），配置落盘
 `~/.dsh/cognee-memory.json`，API Key 在 `~/.dsh/cognee-api-key`（`X-Api-Key`）。
+
+## GLM key 轮换（2026-11-29 新增）
+
+GLM key 用在两处，换 key 时都要动：
+
+1. **tdai proxy（干活通道）**——一键脚本：
+   ```bash
+   cd /Volumes/PSSD/docker/TencentDB-Agent-Memory/deploy/global-images
+   ./rotate-glm-key.sh <新key>     # 验证新 key → 更新 .env → 重启 proxy → 端到端自检
+   ```
+   脚本会先验证新 key 可用才落地，失败不会动现有配置；旧 .env 自动备份。
+
+2. **DSH 的 zai-coding-cn provider**（本会话直连智谱的通道）——在 DSH
+   设置 → 模型/凭据里更新 ZAI_CODING_CN_API_KEY（存于 ~/.dsh/.credentials.yaml）。
+
+MiniMax key 换法同理：改 tdai `.env` 的 `MEMORY_LLM_API_KEY` 和 Cognee `.env` 的
+`LLM_API_KEY`，各自重启即可（Cognee 插件遇 401 会自动重读自己的 key 文件）。

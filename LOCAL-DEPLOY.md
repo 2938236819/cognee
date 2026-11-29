@@ -38,6 +38,9 @@
 
 Cognee 登录：`admin@cognee.dev`，密码在 `.env` 的 `DEFAULT_USER_PASSWORD`。
 
+⚠️ `down -v` 会清用户库 → 旧 API Key 全部失效。重建后需重新生成 key 并更新
+`~/.dsh/cognee-api-key`（DSH 插件 v0.2.3 起遇 401 会自动重读该文件，无需重启）。
+
 ## Cognee 本地适配（fork 的 local/dsh 分支上）
 
 1. `Dockerfile.local` / `cognee-frontend/Dockerfile.local`：免 ghcr + 国内镜像源

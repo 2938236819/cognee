@@ -4,16 +4,19 @@
 自有 fork：[2938236819/cognee](https://github.com/2938236819/cognee)，本地改动在 **`local/dsh`** 分支
 上游仓库：[topoteretes/cognee](https://github.com/topoteretes/cognee)（Apache-2.0，v1.6.11）
 
-## 当前模型架构（2026-11-29 切换到本地 Ollama）
+## 当前模型架构（2026-11-29 最终版：云端 LLM + 本地向量）
 
-| 用途 | 模型 | 跑在哪 |
-|---|---|---|
-| Cognee 记忆抽取（cognify 的 LLM） | `qwen2.5-coder:7b` | 宿主 Ollama |
-| Cognee 向量化 | `bge-m3`（1024 维） | 宿主 Ollama |
-| tdai proxy 对话转发（DSH 主对话） | `qwen2.5-coder:7b` | 宿主 Ollama |
-| tdai 记忆注入的 LLM | `qwen2.5-coder:7b` | 宿主 Ollama |
+| 用途 | 模型 | 跑在哪 | 上下文 |
+|---|---|---|---|
+| tdai proxy 对话转发（DSH 主对话） | `glm-5.3-flash`（公司 key） | 智谱云 | 128K+ |
+| tdai 记忆注入的 LLM | `glm-5.3-flash` | 智谱云 | 128K+ |
+| Cognee 记忆抽取（cognify 的 LLM） | `glm-5.3-flash` | 智谱云 | 128K+ |
+| Cognee 向量化 | `bge-m3`（1024 维） | 宿主 Ollama | — |
 
-原因：opencode.ai 按量余额耗尽（402 Insufficient balance），全部切换到本地，零外部依赖。
+原因：本地 7B 上下文 32K 封顶（64K 时 swap 抖动不可用）、抽取质量差（2 节点 vs GLM 的 54 节点）。
+混合方案：LLM 吃云端的上下文和质量，高频低价的 embedding 留本地。实测建图 54 节点/108 边，cognify 23 秒。
+
+演进史：opencode.ai（余额耗尽 402）→ 本地 Ollama 7B（上下文/质量受限）→ GLM+本地混合（当前）。
 
 ## Ollama
 

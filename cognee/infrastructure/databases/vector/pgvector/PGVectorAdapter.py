@@ -141,6 +141,17 @@ def _is_write_deadlock(error: BaseException) -> bool:
     return isinstance(error, DeadlockDetectedError) or is_deadlock(error)
 
 
+# pgvector 0.8 raises this from an iterative HNSW scan that continues while a vacuum is
+# removing entries from the index. It is fixed for pgvector 0.9.0, which is not released
+# ("Fixed possible error with iterative index scans during HNSW vacuuming").
+_VACUUMED_ELEMENT_ERROR = "cannot load deleted element"
+
+
+def _is_vacuumed_element_error(error: BaseException) -> bool:
+    """Whether pgvector failed an iterative index scan on an entry a vacuum removed."""
+    return isinstance(error, DBAPIError) and _VACUUMED_ELEMENT_ERROR in str(error.orig)
+
+
 def _write_pool_size(pool_args: dict) -> int:
     """Most connections the binary write pool may open: ``pool_size + max_overflow``.
 
@@ -1539,9 +1550,6 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
         if limit <= 0:
             return []
 
-        # NOTE: This needs to be initialized in case search doesn't return a value
-        closest_items = []
-
         # Never select the vector column: results carry only id, payload and distance,
         # and the distance is computed in the database. Fetching vectors made a
         # limit=None search (node-set filtered retrieval reads whole collections)
@@ -1551,88 +1559,109 @@ class PGVectorAdapter(SQLAlchemyAdapter, VectorDBInterface):
             if include_payload
             else [PGVectorDataPoint.c.id]
         )
-        # Use async session to connect to the database
-        async with self.get_async_session() as session:
-            # The column was sized by this engine in create_collection.
-            dimensions = self.embedding_engine.get_vector_size()
-            await self._pgvector_version(session)  # fails fast on an outdated pgvector
-            # The collection's own column type: one created as ``vector`` keeps it.
-            column_type = _stored_type(PGVectorDataPoint.c.vector)
-            indexed_type = _indexed_type(dimensions, column_type)
-            use_index = (
-                indexed_type is not None
-                and not node_name
-                and not exact_scan_required
-                and limit <= _HNSW_MAX_INDEXED_LIMIT
-            )
-            if use_index:
-                # The settings of the indexed scan, in one statement (one round trip).
-                await session.execute(
-                    select(
-                        *[
-                            func.set_config(name, value, True)
-                            for name, value in hnsw_scan_settings(limit).items()
-                        ]
-                    )
+
+        async def nearest_rows(index_allowed: bool) -> list:
+            """The rows nearest the query, read through the HNSW index when it can serve the
+            search and ``index_allowed``, and by the exact scan otherwise."""
+            # Use async session to connect to the database
+            async with self.get_async_session() as session:
+                # The column was sized by this engine in create_collection.
+                dimensions = self.embedding_engine.get_vector_size()
+                await self._pgvector_version(session)  # fails fast on an outdated pgvector
+                # The collection's own column type: one created as ``vector`` keeps it.
+                column_type = _stored_type(PGVectorDataPoint.c.vector)
+                indexed_type = _indexed_type(dimensions, column_type)
+                use_index = (
+                    index_allowed
+                    and indexed_type is not None
+                    and not node_name
+                    and not exact_scan_required
+                    and limit <= _HNSW_MAX_INDEXED_LIMIT
                 )
-            elif indexed_type == column_type:
-                # When the index is on the column itself (every indexed halfvec column, a
-                # vector column up to 2,000 dimensions), Postgres would also pick it for
-                # an exact ORDER BY and return at most hnsw.ef_search rows, before any
-                # node-set filter is applied. Searches that must be exact keep the full
-                # scan.
-                await session.execute(text("SET LOCAL enable_indexscan = off"))
-            if node_name:
-                if node_name_filter_operator == "AND":
-                    filter_operator = "?&"
+                if use_index:
+                    # The settings of the indexed scan, in one statement (one round trip).
+                    await session.execute(
+                        select(
+                            *[
+                                func.set_config(name, value, True)
+                                for name, value in hnsw_scan_settings(limit).items()
+                            ]
+                        )
+                    )
+                elif indexed_type == column_type:
+                    # When the index is on the column itself (every indexed halfvec column, a
+                    # vector column up to 2,000 dimensions), Postgres would also pick it for
+                    # an exact ORDER BY and return at most hnsw.ef_search rows, before any
+                    # node-set filter is applied. Searches that must be exact keep the full
+                    # scan.
+                    await session.execute(text("SET LOCAL enable_indexscan = off"))
+                if node_name:
+                    if node_name_filter_operator == "AND":
+                        filter_operator = "?&"
+                    else:
+                        filter_operator = "?|"
+
+                    from sqlalchemy import bindparam, cast
+                    from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT
+
+                    target = bindparam("target", value=node_name, type_=ARRAY(TEXT()))
+                    query = (
+                        select(
+                            *select_columns,
+                            PGVectorDataPoint.c.vector.cosine_distance(query_vector).label(
+                                "similarity"
+                            ),
+                        )
+                        .where(
+                            cast(PGVectorDataPoint.c.payload, JSONB)
+                            .op("->")("belongs_to_set")
+                            .op(filter_operator)(target)
+                        )
+                        .order_by("similarity")
+                    )
                 else:
-                    filter_operator = "?|"
-
-                from sqlalchemy import bindparam, cast
-                from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TEXT
-
-                target = bindparam("target", value=node_name, type_=ARRAY(TEXT()))
-                query = (
-                    select(
+                    query = select(
                         *select_columns,
                         PGVectorDataPoint.c.vector.cosine_distance(query_vector).label(
                             "similarity"
                         ),
                     )
-                    .where(
-                        cast(PGVectorDataPoint.c.payload, JSONB)
-                        .op("->")("belongs_to_set")
-                        .op(filter_operator)(target)
-                    )
-                    .order_by("similarity")
-                )
-            else:
-                query = select(
-                    *select_columns,
-                    PGVectorDataPoint.c.vector.cosine_distance(query_vector).label("similarity"),
-                )
-                if use_index:
-                    # Order by the indexed expression so the HNSW index serves the scan.
-                    # The returned similarity stays the exact cosine distance, and the rows
-                    # are re-sorted by it below.
-                    query = query.order_by(
-                        _indexed_distance(
-                            PGVectorDataPoint.c.vector, query_vector, indexed_type, dimensions
+                    if use_index:
+                        # Order by the indexed expression so the HNSW index serves the scan.
+                        # The returned similarity stays the exact cosine distance, and the rows
+                        # are re-sorted by it below.
+                        query = query.order_by(
+                            _indexed_distance(
+                                PGVectorDataPoint.c.vector, query_vector, indexed_type, dimensions
+                            )
                         )
-                    )
-                else:
-                    query = query.order_by("similarity")
+                    else:
+                        query = query.order_by("similarity")
 
-            if limit > 0:
-                query = query.limit(limit)
+                if limit > 0:
+                    query = query.limit(limit)
 
-            # Find closest vectors to query_vector
-            closest_items = await session.execute(query)
+                # Find closest vectors to query_vector
+                return (await session.execute(query)).all()
+
+        try:
+            closest_items = await nearest_rows(index_allowed=True)
+        except DBAPIError as error:
+            if not _is_vacuumed_element_error(error):
+                raise
+            # The exact scan reads no index, so it cannot meet the error, and it returns
+            # the rows the search asked for: slower, for this one search.
+            logger.warning(
+                "pgvector failed an iterative index scan of '%s' while the index was being "
+                "vacuumed; the search was run again as an exact scan",
+                collection_name,
+            )
+            closest_items = await nearest_rows(index_allowed=False)
 
         vector_list = []
 
         # Extract distances and find min/max for normalization
-        for vector in closest_items.all():
+        for vector in closest_items:
             vector_list.append(
                 {
                     "id": parse_id(str(vector.id)),

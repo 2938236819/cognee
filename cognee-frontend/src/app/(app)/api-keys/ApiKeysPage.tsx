@@ -95,7 +95,7 @@ export default function ApiKeysPage() {
 
   async function loadKeys() {
     try {
-      const data = await getApiKeys();
+      const data = await getApiKeys(cogniInstance);
       setKeys(Array.isArray(data) ? data.map((k) => ({ ...k, name: k.name || k.label || "", isNew: false })) : []);
     } catch {
       setKeys([]);
@@ -110,7 +110,7 @@ export default function ApiKeysPage() {
     setCreating(true);
     setCreateError(null);
     try {
-      const result = await createApiKey({ name, noRedirectOnAuth: true });
+      const result = await createApiKey({ name, noRedirectOnAuth: true }, cogniInstance);
       if (!result.ok) {
         setCreateError(result.error);
         notifications.show({ title: "Could not create API key", message: result.error, color: "red" });
@@ -143,7 +143,7 @@ export default function ApiKeysPage() {
 
   async function handleRevoke(id: string) {
     try {
-      await deleteApiKey(id);
+      await deleteApiKey(id, cogniInstance);
       trackEvent({ pageName: "API Keys", eventName: "api_key_revoked", additionalProperties: { key_id: id } });
       setKeys((prev) => prev.filter((k) => k.id !== id));
     } catch (err) {

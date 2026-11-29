@@ -21,6 +21,11 @@
   `kickstart com.ollama.ollama` 生效；Ollama.app 的 GUI 设置**不**读 launchctl setenv，
   改完必须用 kickstart 重启服务，并 `ps eww` 复核进程环境变量）
 - 监听：`0.0.0.0:11434`（容器经 `host.docker.internal:11434` 访问）
+- **上下文窗口**：Ollama 默认只有 4096，DSH 一轮就要 ~14k tokens，必爆。已做双保险：
+  1. `launchctl setenv OLLAMA_CONTEXT_LENGTH 16384`（服务级默认）
+  2. Modelfile 里 `PARAMETER num_ctx 32768`（qwen2.5-coder:7b 烤进模型定义，
+     已实测 29022 tokens 请求通过；这是该模型原生上限，YaRN 128K 在 16GB 内存不可行）
+  导入命令：`ollama create qwen2.5-coder:7b -f Modelfile.coder`（GGUF 在 /Volumes/PSSD/gguf/）
 - 模型来源：因 registry.ollama.ai 不稳定（频繁 unexpected EOF），改从 modelscope 下
   GGUF 后 `ollama create` 导入：
   - `qwen2.5-coder-7b-instruct-q4_k_m.gguf` ← Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
